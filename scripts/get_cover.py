@@ -19,10 +19,15 @@ Query sanitization: dirty ID3 tags are cleaned before searching
 (e.g. "[muzmo.ru]", leading track numbers, OST prefixes).
 """
 
-import argparse, json, os, re, sys, unicodedata
+import argparse, json, os, re, struct, subprocess, sys, tempfile, unicodedata
 import urllib.request, urllib.parse
 from mutagen.id3 import ID3, APIC
 from mutagen.flac import FLAC, Picture
+
+# Cover normalization policy (same as scripts/cover_check/apply_fixes.py):
+# longest side <= MAX_SIDE px, aspect ratio kept, no cropping, JPEG output.
+MAX_SIDE = 2000
+MAX_BYTES = 2 * 1024 * 1024
 
 USER_AGENT = "SelfhostMusic/1.0 (selfhost-music; roman-redl@github)"
 MUSICBRAINZ_AGENT = "SelfhostMusic/1.0 (roman-redl@github)"
@@ -338,6 +343,130 @@ def download_cover(url):
     return None
 
 
+def fetch_cover(url):
+    """Download a cover and normalize it. Returns embeddable bytes or None."""
+    data = download_cover(url)
+    return normalize_cover(data) if data else None
+
+
+def _is_jpeg(data):
+    return data[:3] == b"\xff\xd8\xff"
+
+
+def _is_png(data):
+    return data[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def _human(n):
+    return f"{n / 1024 / 1024:.1f} MB" if n >= 1024 * 1024 else f"{n / 1024:.0f} KB"
+
+
+def _image_size(data):
+    """Pure-Python (width, height) of a JPEG or PNG, or None if unreadable.
+    Ignores EXIF orientation (fine for a size check)."""
+    try:
+        if _is_png(data):
+            if data[12:16] != b"IHDR":
+                return None
+            w, h = struct.unpack(">II", data[16:24])
+        elif _is_jpeg(data):
+            i, n = 2, len(data)
+            while i + 4 <= n:
+                if data[i] != 0xFF:
+                    i += 1
+                    continue
+                m = data[i + 1]
+                if m == 0xFF:  # fill byte
+                    i += 1
+                    continue
+                if m == 0x01 or 0xD0 <= m <= 0xD8:  # markers without payload
+                    i += 2
+                    continue
+                if m in (0xD9, 0xDA):  # EOI / SOS reached before any SOFn
+                    return None
+                if 0xC0 <= m <= 0xCF and m not in (0xC4, 0xC8, 0xCC):
+                    h, w = struct.unpack(">HH", data[i + 5 : i + 9])
+                    break
+                i += 2 + struct.unpack(">H", data[i + 2 : i + 4])[0]
+            else:
+                return None
+        else:
+            return None
+    except Exception:
+        return None
+    return (w, h) if w > 0 and h > 0 else None
+
+
+def _probe_size(path):
+    """Return (width, height) of the first video stream via ffprobe."""
+    out = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=width,height", "-of", "csv=p=0", path,
+        ],
+        capture_output=True, timeout=60, check=True,
+    ).stdout.decode("ascii", "ignore").strip()
+    w, h = out.splitlines()[0].split(",")[:2]
+    return int(w), int(h)
+
+
+def normalize_cover(data):
+    """Normalize cover bytes before embedding. Returns bytes or None.
+
+    Policy: longest side <= MAX_SIDE, aspect ratio kept, no cropping, JPEG.
+    JPEG/PNG that already fit (side <= MAX_SIDE and size <= MAX_BYTES) are
+    returned unchanged (no generation loss; sizes read in pure Python, so
+    ffmpeg is not needed). Everything else is re-encoded to JPEG with ffmpeg.
+    If ffmpeg/ffprobe is missing or fails, a warning is printed and JPEG/PNG
+    up to MAX_BYTES are embedded as they are; anything else gives None
+    (a file ffmpeg cannot decode is never passed through).
+    """
+    is_jp = _is_jpeg(data) or _is_png(data)
+    size = _image_size(data) if is_jp else None
+    if size and max(size) <= MAX_SIDE and len(data) <= MAX_BYTES:
+        return data
+    try:
+        with tempfile.TemporaryDirectory(prefix="getcover-") as tmp:
+            src = os.path.join(tmp, "in.bin")
+            dst = os.path.join(tmp, "out.jpg")
+            with open(src, "wb") as f:
+                f.write(data)
+            w, h = size or _probe_size(src)
+            if is_jp and max(w, h) <= MAX_SIDE and len(data) <= MAX_BYTES:
+                return data
+            subprocess.run(
+                [
+                    "ffmpeg", "-v", "error", "-y", "-i", src, "-frames:v", "1",
+                    "-vf",
+                    f"scale='min({MAX_SIDE},iw)':'min({MAX_SIDE},ih)'"
+                    ":force_original_aspect_ratio=decrease",
+                    "-q:v", "2", dst,
+                ],
+                capture_output=True, timeout=120, check=True,
+            )
+            with open(dst, "rb") as f:
+                out = f.read()
+            if not _is_jpeg(out):
+                raise ValueError("ffmpeg produced no JPEG output")
+            ow, oh = _image_size(out) or _probe_size(dst)
+            print(
+                f"  Re-encoded cover: {_human(len(data))} {w}x{h} -> "
+                f"{_human(len(out))} {ow}x{oh}"
+            )
+            return out
+    except Exception as e:
+        detail = e
+        if isinstance(e, subprocess.CalledProcessError):
+            detail = (e.stderr or b"").decode("utf-8", "ignore").strip()[-200:] or e
+        print(f"  WARNING: cover normalization failed: {detail}", file=sys.stderr)
+        # ffmpeg itself rejected a file whose header we could not read: undecodable
+        undecodable = size is None and isinstance(e, subprocess.CalledProcessError)
+        if is_jp and len(data) <= MAX_BYTES and not undecodable:
+            print("  WARNING: embedding original cover bytes unchanged", file=sys.stderr)
+            return data
+        return None
+
+
 def embed_cover(filepath, image_data):
     """Embed JPEG/PNG cover art into MP3 or FLAC. Removes existing covers first."""
     mime = "image/jpeg"
@@ -431,9 +560,17 @@ def process_file(filepath, force=False):
     # it applies even when the file already has an embedded cover.
     manual_data = manual_cover(filepath)
     if manual_data:
-        if embed_cover(filepath, manual_data):
-            print(f"  COVER: manual ({len(manual_data)} bytes)")
+        # An unusable manual cover stops the run (no online fallback), so the
+        # watcher sees a failure and keeps the user's image.
+        cover = normalize_cover(manual_data)
+        if cover is None:
+            print("  SKIP: manual cover unusable (cannot normalize, ffmpeg failed or not an image)")
+            return False
+        if embed_cover(filepath, cover):
+            print(f"  COVER: manual ({len(cover)} bytes)")
             return True
+        print("  SKIP: manual cover unusable (embedding failed)")
+        return False
 
     if not force and has_cover(filepath):
         print("  SKIP: already has cover (use --force to overwrite)")
@@ -466,7 +603,7 @@ def process_file(filepath, force=False):
     for name, func in sources:
         url = func(artist, title)
         if url:
-            data = download_cover(url)
+            data = fetch_cover(url)
             if data:
                 if embed_cover(filepath, data):
                     print(f"  COVER: {name} ({len(data)} bytes)")
@@ -479,7 +616,7 @@ def process_file(filepath, force=False):
         for name, func in sources:
             url = func(raw_artist, raw_title)
             if url:
-                data = download_cover(url)
+                data = fetch_cover(url)
                 if data:
                     if embed_cover(filepath, data):
                         print(f"  COVER: {name} [{len(data)} bytes] (raw tags)")

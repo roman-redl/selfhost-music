@@ -22,7 +22,7 @@ APP_DIR="/opt/selfhost-music"
 echo "=== [1/8] System update ==="
 apt-get update -qq
 apt-get upgrade -y -qq
-apt-get install -y -qq curl wget git ufw inotify-tools davfs2
+apt-get install -y -qq curl wget git ufw inotify-tools davfs2 ffmpeg
 
 echo "=== [2/8] Configure firewall (UFW) ==="
 ufw default deny incoming
