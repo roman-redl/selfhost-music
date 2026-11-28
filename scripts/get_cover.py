@@ -19,7 +19,8 @@ Query sanitization: dirty ID3 tags are cleaned before searching
 (e.g. "[muzmo.ru]", leading track numbers, OST prefixes).
 """
 
-import argparse, json, os, re, sys, urllib.request, urllib.parse
+import argparse, json, os, re, sys, unicodedata
+import urllib.request, urllib.parse
 from mutagen.id3 import ID3, APIC
 from mutagen.flac import FLAC, Picture
 
@@ -115,25 +116,101 @@ def deezer_search(artist, title):
     return None
 
 
-def itunes_search(artist, title):
-    """Search iTunes for artwork URL."""
-    query = f"{artist} {title}"
+_APOSTROPHES = str.maketrans({c: "'" for c in "’ʼ‘`"})
+_CYRILLIC_RE = re.compile(r"[Ѐ-ӿ]")
+_TRAILING_BRACKETS_RE = re.compile(r"\s*[\(\[][^()\[\]]*[\)\]]\s*$")
+
+
+def has_cyrillic(text):
+    return bool(_CYRILLIC_RE.search(text or ""))
+
+
+def normalize_name(name):
+    """Normalize a name for exact comparison (not fuzzy): NFC, casefold,
+    apostrophe variants -> ', ё -> е, collapsed whitespace."""
+    name = unicodedata.normalize("NFC", name or "").translate(_APOSTROPHES)
+    return re.sub(r"\s+", " ", name.casefold().replace("ё", "е")).strip()
+
+
+def _contains_words(a, b):
+    """True if a is inside b or b is inside a, on word boundaries."""
+    if not a or not b:
+        return False
+    return bool(
+        re.search(rf"(?<!\w){re.escape(a)}(?!\w)", b)
+        or re.search(rf"(?<!\w){re.escape(b)}(?!\w)", a)
+    )
+
+
+_ARTIST_SEPARATORS_RE = re.compile(
+    r"\s*(?:;|,|&|/|(?<!\w)(?:feat|ft|featuring|with)\b\.?)\s*"
+)
+
+
+def _artist_parts(name):
+    """Normalized artist name split into collaborators ('A & B', 'A feat. B').
+    'and' / 'и' / 'x' are NOT separators: 'Паша и Лена' is one act."""
+    parts = _ARTIST_SEPARATORS_RE.split(normalize_name(name))
+    return {p for p in parts if p}
+
+
+def artist_matches(wanted, found):
+    """Exact match after normalization: the whole names are equal, or a
+    collaborator of one equals a collaborator of the other. Plain substring
+    containment is not used ('Лена' must not match 'Паша и Лена')."""
+    return bool(_artist_parts(wanted) & _artist_parts(found))
+
+
+def title_matches(wanted, track_name):
+    """Same as artist_matches, but trailing '(Remastered 2011)' / '[Live]'
+    suffixes are stripped from the iTunes track/album name first."""
+    track_name = track_name or ""
+    while True:
+        stripped = _TRAILING_BRACKETS_RE.sub("", track_name)
+        if stripped == track_name:
+            break
+        track_name = stripped
+    return _contains_words(normalize_name(wanted), normalize_name(track_name))
+
+
+def _itunes_query(term, country):
+    """One iTunes Search API call. Returns the list of results ([] on error)."""
+    params = {"term": term, "entity": "song", "limit": 10, "media": "music"}
+    if country:
+        params["country"] = country
+    url = "https://itunes.apple.com/search?" + urllib.parse.urlencode(params)
     try:
-        url = (
-            "https://itunes.apple.com/search?"
-            f"term={urllib.parse.quote(query)}&limit=3&media=music"
-        )
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         with urllib.request.urlopen(req, timeout=10) as r:
-            data = json.loads(r.read())
-        for item in data.get("results", []):
-            cover = item.get("artworkUrl100", "").replace("100x100", "600x600")
-            if cover:
-                art_name = item.get("artistName", "").lower()
-                if artist.lower() in art_name or art_name in artist.lower():
-                    return cover
+            return json.loads(r.read()).get("results", [])
     except Exception:
-        pass
+        return []
+
+
+def itunes_search(artist, title):
+    """Search iTunes for artwork URL.
+
+    Cyrillic artist/title: the ru store first, then the default store. In each
+    store: artist+title query, then (if no matching item) title only. An item
+    is accepted only if both artist (collaborator-wise equality) and track or
+    album title (containment on word boundaries) match after normalization.
+    """
+    countries = ["ru", None] if has_cyrillic(artist) or has_cyrillic(title) else [None]
+    for country in countries:
+        for term in (f"{artist} {title}", title):
+            for item in _itunes_query(term, country):
+                cover = item.get("artworkUrl100", "")
+                if (
+                    cover
+                    and artist_matches(artist, item.get("artistName", ""))
+                    and (
+                        title_matches(title, item.get("trackName", ""))
+                        # the library names albums after tracks, and a track
+                        # may share its name with the real album
+                        or title_matches(title, item.get("collectionName", ""))
+                    )
+                ):
+                    return cover.replace("100x100", "1000x1000")
     return None
 
 
