@@ -107,6 +107,6 @@ public one. Private docs (incident journal, claude-api instructions, playlist
 snapshots) live there; read `handoff/project-context.md` first when present —
 it overrides generic rules. Cross-machine session handoffs (any personal
 project) live in `handoff/sessions/`: written ONLY on explicit request via the
-`/handoff` skill (read rules and lifecycle: `~/personal-projects/CLAUDE.md`).
+`/handoff` skill (read rules and lifecycle: `CLAUDE.md` in the personal-projects root).
 Work/corporate secrets never go there; personal passwords and keys are fine
 (e.g. the proxy password).
